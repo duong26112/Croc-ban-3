@@ -25,6 +25,7 @@ const (
 
 // Message is the possible payload for messaging
 type Message struct {
+	Seq     uint64 `json:"seq,omitempty"`
 	Type    Type   `json:"t,omitempty"`
 	Message string `json:"m,omitempty"`
 	Bytes   []byte `json:"b,omitempty"`

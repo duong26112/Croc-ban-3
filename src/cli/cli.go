@@ -93,6 +93,7 @@ func Run() (err error) {
 			Action:      relay,
 			Flags: []cli.Flag{
 				&cli.StringFlag{Name: "host", Usage: "host of the relay"},
+				&cli.StringFlag{Name: "peers", Usage: "comma-separated peer relay addresses (host:port)"},
 				&cli.StringFlag{Name: "ports", Value: "9009,9010,9011,9012,9013", Usage: "ports of the relay", EnvVars: []string{"CROC_PORTS"}},
 				&cli.IntFlag{Name: "port", Value: 9009, Usage: "base port for the relay", EnvVars: []string{"CROC_PORT"}},
 				&cli.IntFlag{Name: "transfers", Value: 5, Usage: "number of ports to use for relay"},
@@ -813,6 +814,13 @@ func relay(c *cli.Context) (err error) {
 	}
 
 	tcpPorts := strings.Join(ports[1:], ",")
+	if c.IsSet("peers") {
+		peers, err := croc.ParsePeers(c.String("peers"))
+		if err != nil {
+			return err
+		}
+		tcpPorts += ";peers=" + strings.Join(peers, ",")
+	}
 	for i, port := range ports {
 		if i == 0 {
 			continue

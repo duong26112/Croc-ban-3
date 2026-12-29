@@ -537,6 +537,15 @@ func PingServer(address string) (err error) {
 // ConnectToTCPServer will initiate a new connection
 // to the specified address, room with optional time limit
 func ConnectToTCPServer(address, password, room string, timelimit ...time.Duration) (c *comm.Comm, banner string, ipaddr string, err error) {
+	return connectServer(address, password, room, 0, timelimit...)
+}
+
+// ConnectPeer also bounds the relay handshake: a peer may accept TCP but never reply.
+func ConnectPeer(address, password, room string, timeout time.Duration) (*comm.Comm, string, string, error) {
+	return connectServer(address, password, room, timeout, timeout)
+}
+
+func connectServer(address, password, room string, handshake time.Duration, timelimit ...time.Duration) (c *comm.Comm, banner string, ipaddr string, err error) {
 	if len(timelimit) > 0 {
 		c, err = comm.NewConnection(address, timelimit[0])
 	} else {
@@ -547,6 +556,11 @@ func ConnectToTCPServer(address, password, room string, timelimit ...time.Durati
 		return
 	}
 
+	if handshake > 0 {
+		socket := c.Connection()
+		timer := time.AfterFunc(handshake, func() { _ = socket.Close() })
+		defer timer.Stop()
+	}
 	// get PAKE connection with server to establish strong key to transfer info
 	A, err := pake.InitCurve(weakKey, 0, "siec")
 	if err != nil {

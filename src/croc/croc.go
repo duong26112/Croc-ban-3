@@ -136,7 +136,8 @@ type Client struct {
 	limiter                *rate.Limiter
 
 	// tcp connections
-	conn []*comm.Comm
+	conn  []*comm.Comm
+	multi *multiRelay
 
 	bar             *progressbar.ProgressBar
 	longestFilename int
@@ -656,7 +657,7 @@ func (c *Client) transferOverLocalRelay(errchan chan<- error) {
 	c.conn[0] = conn
 	log.Debug("exchanged header message")
 	c.Options.RelayAddress = "127.0.0.1"
-	c.Options.RelayPorts = strings.Split(banner, ",")
+	c.readBanner(banner)
 	if c.Options.NoMultiplexing {
 		log.Debug("no multiplexing")
 		c.Options.RelayPorts = []string{c.Options.RelayPorts[0]}
@@ -853,7 +854,7 @@ On the other computer run:
 			}
 
 			c.conn[0] = conn
-			c.Options.RelayPorts = strings.Split(banner, ",")
+			c.readBanner(banner)
 			if c.Options.NoMultiplexing {
 				log.Debug("no multiplexing")
 				c.Options.RelayPorts = []string{c.Options.RelayPorts[0]}
@@ -1141,7 +1142,7 @@ func (c *Client) Receive() (err error) {
 	if err = c.conn[0].Send(handshakeRequest); err != nil {
 		log.Errorf("handshake send error: %v", err)
 	}
-	c.Options.RelayPorts = strings.Split(banner, ",")
+	c.readBanner(banner)
 	if c.Options.NoMultiplexing {
 		log.Debug("no multiplexing")
 		c.Options.RelayPorts = []string{c.Options.RelayPorts[0]}
@@ -1160,6 +1161,9 @@ func (c *Client) Receive() (err error) {
 }
 
 func (c *Client) transfer() (err error) {
+	if c.multi != nil {
+		defer c.multi.close()
+	}
 	// connect to the server
 
 	// quit with c.quit <- true
@@ -1168,7 +1172,7 @@ func (c *Client) transfer() (err error) {
 	// if recipient, initialize with sending pake information
 	log.Debug("ready")
 	if !c.Options.IsSender && !c.Step1ChannelSecured {
-		err = message.Send(c.conn[0], c.Key, message.Message{
+		err = c.sendControl(message.Message{
 			Type:   message.TypePAKE,
 			Bytes:  c.Pake.Bytes(),
 			Bytes2: []byte(c.Options.Curve),
@@ -1187,7 +1191,7 @@ func (c *Client) transfer() (err error) {
 		}
 		var data []byte
 		var done bool
-		data, err = c.conn[0].Receive()
+		data, err = c.receiveControl()
 		if err != nil {
 			log.Debugf("got error receiving: %v", err)
 			if !c.Step1ChannelSecured {
@@ -1217,6 +1221,9 @@ func (c *Client) transfer() (err error) {
 		err = nil
 	}
 	if c.Options.IsSender && c.SuccessfulTransfer {
+		if c.multi != nil {
+			c.multi.report()
+		}
 		for _, file := range c.FilesToTransfer {
 			if file.TempFile {
 				fmt.Println("Removing " + file.Name)
@@ -1304,6 +1311,9 @@ func (c *Client) processMessageFileInfo(m message.Message) (done bool, err error
 	}
 	c.Options.SendingText = senderInfo.SendingText
 	c.Options.NoCompress = senderInfo.NoCompress
+	if c.multi != nil {
+		c.startReaders()
+	}
 	c.Options.HashAlgorithm = senderInfo.HashAlgorithm
 	c.EmptyFoldersToTransfer = senderInfo.EmptyFoldersToTransfer
 	c.TotalNumberFolders = senderInfo.TotalNumberFolders
@@ -1383,7 +1393,7 @@ func (c *Client) processMessageFileInfo(m message.Message) (done bool, err error
 		}
 		choice := strings.ToLower(utils.GetInput(""))
 		if choice != "" && choice != "y" && choice != "yes" {
-			err = message.Send(c.conn[0], c.Key, message.Message{
+			err = c.sendControl(message.Message{
 				Type:    message.TypeError,
 				Message: "refusing files",
 			})
@@ -1426,7 +1436,7 @@ func (c *Client) processMessageFileInfo(m message.Message) (done bool, err error
 		c.SuccessfulTransfer = true
 		c.Step3RecipientRequestFile = true
 		c.Step4FileTransferred = true
-		errStopTransfer := message.Send(c.conn[0], c.Key, message.Message{
+		errStopTransfer := c.sendControl(message.Message{
 			Type: message.TypeFinished,
 		})
 		if errStopTransfer != nil {
@@ -1475,7 +1485,7 @@ func (c *Client) processMessagePake(m message.Message) (err error) {
 			return
 		}
 		log.Debug("sender sending pake+salt")
-		err = message.Send(c.conn[0], c.Key, message.Message{
+		err = c.sendControl(message.Message{
 			Type:   message.TypePAKE,
 			Bytes:  c.Pake.Bytes(),
 			Bytes2: salt,
@@ -1498,44 +1508,49 @@ func (c *Client) processMessagePake(m message.Message) (err error) {
 	}
 	log.Debugf("generated key = %+x with salt %x", c.Key, salt)
 
-	// connects to the other ports of the server for transfer
-	var wg sync.WaitGroup
-	wg.Add(len(c.Options.RelayPorts))
-	for i := 0; i < len(c.Options.RelayPorts); i++ {
-		log.Debugf("port: [%s]", c.Options.RelayPorts[i])
-		go func(j int) {
-			defer wg.Done()
-			var host string
-			if c.Options.RelayAddress == "127.0.0.1" {
-				host = c.Options.RelayAddress
-			} else {
-				host, _, err = net.SplitHostPort(c.Options.RelayAddress)
-				if err != nil {
-					log.Errorf("bad relay address %s", c.Options.RelayAddress)
-					return
+	if c.multi != nil {
+		c.connectRelays()
+	} else {
+		// connects to the other ports of the server for transfer
+		var wg sync.WaitGroup
+		wg.Add(len(c.Options.RelayPorts))
+		for i := 0; i < len(c.Options.RelayPorts); i++ {
+			log.Debugf("port: [%s]", c.Options.RelayPorts[i])
+			go func(j int) {
+				defer wg.Done()
+				var host string
+				if c.Options.RelayAddress == "127.0.0.1" {
+					host = c.Options.RelayAddress
+				} else {
+					host, _, err = net.SplitHostPort(c.Options.RelayAddress)
+					if err != nil {
+						log.Errorf("bad relay address %s", c.Options.RelayAddress)
+						return
+					}
 				}
-			}
-			server := net.JoinHostPort(host, c.Options.RelayPorts[j])
-			log.Debugf("connecting to %s", server)
-			c.conn[j+1], _, _, err = tcp.ConnectToTCPServer(
-				server,
-				c.Options.RelayPassword,
-				fmt.Sprintf("%s-%d", c.Options.RoomName, j),
-			)
-			if err != nil {
-				panic(err)
-			}
-			log.Debugf("connected to %s", server)
-			if !c.Options.IsSender {
-				go c.receiveData(j)
-			}
-		}(i)
+				server := net.JoinHostPort(host, c.Options.RelayPorts[j])
+				log.Debugf("connecting to %s", server)
+				c.conn[j+1], _, _, err = tcp.ConnectToTCPServer(
+					server,
+					c.Options.RelayPassword,
+					fmt.Sprintf("%s-%d", c.Options.RoomName, j),
+				)
+				if err != nil {
+					panic(err)
+				}
+				log.Debugf("connected to %s", server)
+				if !c.Options.IsSender {
+					go c.receiveData(j)
+				}
+			}(i)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 	if !c.Options.IsSender {
 		log.Debug("sending external IP")
-		err = message.Send(c.conn[0], c.Key, message.Message{
+		err = c.sendControl(message.Message{
 			Type:    message.TypeExternalIP,
+			Bytes2:  c.availableLanes(),
 			Message: c.ExternalIP,
 			Bytes:   m.Bytes,
 		})
@@ -1546,11 +1561,17 @@ func (c *Client) processMessagePake(m message.Message) (err error) {
 func (c *Client) processExternalIP(m message.Message) (done bool, err error) {
 	log.Debugf("received external IP: %+v", m)
 	if c.Options.IsSender {
-		err = message.Send(c.conn[0], c.Key, message.Message{
+		err = c.sendControl(message.Message{
 			Type:    message.TypeExternalIP,
+			Bytes2:  c.availableLanes(),
 			Message: c.ExternalIP,
 		})
 		if err != nil {
+			return true, err
+		}
+	}
+	if c.multi != nil {
+		if err = c.activateRelays(m.Bytes2); err != nil {
 			return true, err
 		}
 	}
@@ -1571,6 +1592,18 @@ func (c *Client) processMessage(payload []byte) (done bool, err error) {
 		return
 	}
 
+	if c.multi != nil && c.multi.active {
+		if m.Seq == 0 {
+			return true, fmt.Errorf("missing control sequence")
+		}
+		if m.Seq <= c.multi.received {
+			return false, nil
+		}
+		if m.Seq != c.multi.received+1 {
+			return true, fmt.Errorf("out of order control message")
+		}
+		c.multi.received = m.Seq
+	}
 	// only "pake" messages should be unencrypted
 	// if a non-"pake" message is received unencrypted something
 	// is weird
@@ -1582,7 +1615,7 @@ func (c *Client) processMessage(payload []byte) (done bool, err error) {
 
 	switch m.Type {
 	case message.TypeFinished:
-		err = message.Send(c.conn[0], c.Key, message.Message{
+		err = c.sendControl(message.Message{
 			Type: message.TypeFinished,
 		})
 		done = true
@@ -1611,6 +1644,11 @@ func (c *Client) processMessage(payload []byte) (done bool, err error) {
 		if err != nil {
 			return
 		}
+		if c.multi != nil {
+			if err := c.validateRequest(remoteFile); err != nil {
+				return true, err
+			}
+		}
 		c.FilesToTransferCurrentNum = remoteFile.FilesToTransferCurrentNum
 		c.CurrentFileChunkRanges = remoteFile.CurrentFileChunkRanges
 		c.CurrentFileChunks = utils.ChunkRangesToChunks(c.CurrentFileChunkRanges)
@@ -1627,7 +1665,7 @@ func (c *Client) processMessage(payload []byte) (done bool, err error) {
 			fmt.Fprintf(os.Stderr, "Send to machine '%s'? (Y/n) ", remoteFile.MachineID)
 			choice := strings.ToLower(utils.GetInput(""))
 			if choice != "" && choice != "y" && choice != "yes" {
-				err = message.Send(c.conn[0], c.Key, message.Message{
+				err = c.sendControl(message.Message{
 					Type:    message.TypeError,
 					Message: "refusing files",
 				})
@@ -1641,10 +1679,15 @@ func (c *Client) processMessage(payload []byte) (done bool, err error) {
 		c.Step4FileTransferred = false
 		c.Step3RecipientRequestFile = false
 		log.Debug("sending close-recipient")
-		err = message.Send(c.conn[0], c.Key, message.Message{
+		err = c.sendControl(message.Message{
 			Type: message.TypeCloseRecipient,
 		})
 	case message.TypeCloseRecipient:
+		if c.multi != nil {
+			if err = c.finishSink(); err != nil {
+				return true, err
+			}
+		}
 		c.Step4FileTransferred = false
 		c.Step3RecipientRequestFile = false
 	}
@@ -1678,7 +1721,7 @@ func (c *Client) updateIfSenderChannelSecured() (err error) {
 			log.Error(err)
 			return
 		}
-		err = message.Send(c.conn[0], c.Key, message.Message{
+		err = c.sendControl(message.Message{
 			Type:  message.TypeFileInfo,
 			Bytes: b,
 		})
@@ -1754,11 +1797,11 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 	if finished {
 		// TODO: do the last finishing stuff
 		log.Debug("finished")
-		err = message.Send(c.conn[0], c.Key, message.Message{
+		err = c.sendControl(message.Message{
 			Type: message.TypeFinished,
 		})
 		if err != nil {
-			panic(err)
+			return err
 		}
 		c.SuccessfulTransfer = true
 		c.FilesHasFinished[c.FilesToTransferCurrentNum] = struct{}{}
@@ -1786,8 +1829,11 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 		c.setBar()
 	}
 
+	if c.multi != nil {
+		c.prepareSink()
+	}
 	log.Debugf("sending recipient ready with %d chunks", len(c.CurrentFileChunks))
-	err = message.Send(c.conn[0], c.Key, message.Message{
+	err = c.sendControl(message.Message{
 		Type:  message.TypeRecipientReady,
 		Bytes: bRequest,
 	})
@@ -1968,8 +2014,7 @@ func (c *Client) updateIfRecipientHasFileInfo() (err error) {
 			break
 		}
 	}
-	c.recipientGetFileReady(finished)
-	return
+	return c.recipientGetFileReady(finished)
 }
 
 func (c *Client) fmtPrintUpdate() {
@@ -2039,6 +2084,15 @@ func (c *Client) updateState() (err error) {
 		if err != nil {
 			return
 		}
+		if c.multi != nil {
+			if err = c.sendRelayedFile(); err != nil {
+				return err
+			}
+			c.bar.Finish()
+			c.Step3RecipientRequestFile = false
+			c.Step4FileTransferred = false
+			return c.sendControl(message.Message{Type: message.TypeCloseRecipient})
+		}
 		for i := 0; i < len(c.Options.RelayPorts); i++ {
 			log.Debugf("starting sending over comm %d", i)
 			go c.sendData(i)
@@ -2070,6 +2124,11 @@ func (c *Client) setBar() {
 		progressbar.OptionSetVisibility(!c.Options.SendingText),
 	)
 	byteToDo := int64(len(c.CurrentFileChunks) * models.TCP_BUFFER_SIZE / 2)
+	if c.multi != nil && len(c.CurrentFileChunks) > 0 {
+		size := c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
+		last := c.CurrentFileChunks[len(c.CurrentFileChunks)-1]
+		byteToDo -= max(int64(0), last+models.TCP_BUFFER_SIZE/2-size)
+	}
 	if byteToDo > 0 {
 		bytesDone := c.FilesToTransfer[c.FilesToTransferCurrentNum].Size - byteToDo
 		log.Debug(byteToDo)
@@ -2136,7 +2195,7 @@ func (c *Client) receiveData(i int) {
 				log.Tracef("Successful closing %s", c.CurrentFile.Name())
 			}
 			log.Tracef("sending close-sender")
-			if sendErr := message.Send(c.conn[0], c.Key, message.Message{
+			if sendErr := c.sendControl(message.Message{
 				Type: message.TypeCloseSender,
 			}); sendErr != nil {
 				log.Tracef("sending close-sender: %v", sendErr)
@@ -2169,7 +2228,7 @@ func (c *Client) receiveData(i int) {
 				fmt.Print(string(b))
 			}
 			log.Debug("sending close-sender")
-			err = message.Send(c.conn[0], c.Key, message.Message{
+			err = c.sendControl(message.Message{
 				Type: message.TypeCloseSender,
 			})
 			if err != nil {
